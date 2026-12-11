@@ -1,4 +1,4 @@
-import { ArrowLeft, Mail } from 'lucide-react'
+import { ArrowLeft, KeyRound } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import PageHeading from '../components/layout/PageHeading'
@@ -6,14 +6,15 @@ import PreviewShell from '../components/layout/PreviewShell'
 import Alert from '../components/ui/Alert'
 import Button from '../components/ui/Button'
 import OtpInput from '../components/ui/OtpInput'
-import { authConfig } from '../config/site'
+import { authConfig, site } from '../config/site'
 import { useCooldown } from '../hooks/useCooldown'
 import { useDocumentTitle } from '../hooks/useDocumentTitle'
-import { friendlyAuthError } from '../lib/errors'
+import { friendlyCodeError } from '../lib/errors'
 import { clearOtpSession, getOtpEmail, OTP_COOLDOWN_KEY, rememberOtpEmail } from '../lib/otpSession'
-import { sendEmailOtp, verifyEmailOtp } from '../services/auth'
+import { requestLoginCode, verifyLoginCode } from '../services/auth'
 
-const MAX_ATTEMPTS = 5
+// Server responses after which this code can never succeed: a new one is needed.
+const DEAD_CODE = new Set(['code_locked', 'code_expired'])
 
 export default function VerifyOtpPage() {
   useDocumentTitle('Enter your code')
@@ -28,7 +29,7 @@ export default function VerifyOtpPage() {
   const [verified, setVerified] = useState(false)
   const [error, setError] = useState(null)
   const [notice, setNotice] = useState(null)
-  const [attempts, setAttempts] = useState(0)
+  const [needsNewCode, setNeedsNewCode] = useState(false)
   const [resending, setResending] = useState(false)
   const [cooldown, startCooldown] = useCooldown(OTP_COOLDOWN_KEY, authConfig.resendCooldownSeconds)
   const inputRef = useRef(null)
@@ -40,7 +41,7 @@ export default function VerifyOtpPage() {
 
   if (!email) return <Navigate to="/login" replace />
 
-  const lockedOut = attempts >= MAX_ATTEMPTS
+  const lockedOut = needsNewCode
 
   async function verify(token) {
     if (inFlight.current || lockedOut) return
@@ -53,19 +54,14 @@ export default function VerifyOtpPage() {
     setError(null)
     setNotice(null)
     try {
-      await verifyEmailOtp(email, token)
+      await verifyLoginCode(email, token)
       clearOtpSession()
       setVerified(true)
       // The session now exists; the route guard redirects to the right place.
     } catch (err) {
-      const next = attempts + 1
-      setAttempts(next)
       setCode('')
-      setError(
-        next >= MAX_ATTEMPTS
-          ? 'Too many incorrect attempts. Please request a new code.'
-          : friendlyAuthError(err),
-      )
+      if (DEAD_CODE.has(err.code)) setNeedsNewCode(true)
+      setError(friendlyCodeError(err))
       requestAnimationFrame(() => inputRef.current?.focus())
     } finally {
       inFlight.current = false
@@ -79,15 +75,16 @@ export default function VerifyOtpPage() {
     setError(null)
     setNotice(null)
     try {
-      await sendEmailOtp(email)
+      await requestLoginCode(email)
       rememberOtpEmail(email)
       startCooldown()
-      setAttempts(0)
+      setNeedsNewCode(false)
       setCode('')
-      setNotice('A new code is on its way. Codes from earlier emails will no longer work.')
+      setNotice('A new code has been requested. Any earlier code no longer works.')
       requestAnimationFrame(() => inputRef.current?.focus())
     } catch (err) {
-      setError(friendlyAuthError(err))
+      if (err.code === 'too_soon') startCooldown(err.retryAfter)
+      setError(friendlyCodeError(err))
     } finally {
       setResending(false)
     }
@@ -103,14 +100,25 @@ export default function VerifyOtpPage() {
       <div className="w-full max-w-md animate-fade-up">
         <div className="mb-8 flex justify-center">
           <span className="inline-flex size-12 items-center justify-center rounded-full border border-gold/40 text-gold">
-            <Mail aria-hidden="true" strokeWidth={1.25} className="size-5" />
+            <KeyRound aria-hidden="true" strokeWidth={1.25} className="size-5" />
           </span>
         </div>
 
-        <PageHeading eyebrow="Check your inbox" title="Enter your code">
+        <PageHeading eyebrow="Code requested" title="Enter your code">
           <p>
-            We sent a {length}-digit code to <span className="break-all text-cream">{email}</span>. It expires in{' '}
-            {authConfig.otpExpiryMinutes} minutes.
+            Your request for <span className="break-all text-cream">{email}</span> has been sent to the house. For
+            privacy, codes are not emailed to visitors:{' '}
+            {site.ownerContact ? (
+              <>
+                please contact <span className="break-all text-cream">{site.ownerContact}</span>
+              </>
+            ) : (
+              'please contact the owner'
+            )}{' '}
+            to receive your {length}-digit code.
+          </p>
+          <p className="mt-3 text-sm text-faint">
+            The code expires in {authConfig.otpExpiryMinutes} minutes and works only once.
           </p>
         </PageHeading>
 
@@ -155,9 +163,9 @@ export default function VerifyOtpPage() {
 
         <div className="mt-8 flex flex-col items-center gap-4 text-sm">
           <p className="text-muted">
-            Didn&rsquo;t receive it? Check spam, or{' '}
+            Code expired or lost?{' '}
             {cooldown > 0 ? (
-              <span className="tabular-nums text-faint">resend in {cooldown}s</span>
+              <span className="tabular-nums text-faint">request again in {cooldown}s</span>
             ) : (
               <button
                 type="button"
@@ -165,7 +173,7 @@ export default function VerifyOtpPage() {
                 disabled={resending}
                 className="text-gold underline-offset-4 transition-colors hover:text-cream hover:underline disabled:opacity-50"
               >
-                {resending ? 'sending…' : 'send a new code'}
+                {resending ? 'requesting…' : 'request a new code'}
               </button>
             )}
           </p>

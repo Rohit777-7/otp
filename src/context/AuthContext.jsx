@@ -2,8 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { authConfig } from '../config/site'
 import { isAuthExpiredError } from '../lib/errors'
 import { isSupabaseConfigured, supabase } from '../lib/supabase'
-import { fetchAccessStatus, signOutEverywhere, touchProfile } from '../services/auth'
-import { AuthContext } from './auth-context'
+import { ACCESS_STATUS, fetchAccessStatus, signOutEverywhere, touchProfile } from '../services/auth'
+import { AuthContext, SESSION_EXPIRED_KEY } from './auth-context'
 
 /**
  * Holds the Supabase session and the user's access status.
@@ -55,6 +55,13 @@ export function AuthProvider({ children }) {
     setStatusLoading(true)
     try {
       const status = await fetchAccessStatus()
+      if (status === ACCESS_STATUS.EXPIRED) {
+        // The database no longer accepts this session (too old, or signed out
+        // elsewhere): clear it here too and tell the login page why.
+        sessionStorage.setItem(SESSION_EXPIRED_KEY, '1')
+        await supabase.auth.signOut({ scope: 'local' })
+        return null
+      }
       if (seq === requestSeq.current) setAccess({ userId: current.user.id, status, error: null })
       return status
     } catch (error) {

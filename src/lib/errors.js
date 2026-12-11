@@ -35,6 +35,31 @@ export function friendlyAuthError(error) {
   return GENERIC
 }
 
+/** Errors from the request-code / verify-code Edge Functions. */
+export function friendlyCodeError(error) {
+  if (!error) return null
+  switch (error.code) {
+    case 'network':
+      return 'We could not reach the server. Please check your connection and try again.'
+    case 'invalid_email':
+      return 'Please enter a valid email address.'
+    case 'too_soon':
+      return `A code was requested moments ago. Please wait ${error.retryAfter || 60}s before asking for another.`
+    case 'rate_limited':
+      return 'Too many attempts. Please wait a while before trying again.'
+    case 'invalid_code':
+      return 'That code is not correct. Please check it and try again.'
+    case 'code_expired':
+      return 'That code has expired. Please request a new one.'
+    case 'code_locked':
+      return 'Too many incorrect attempts for this code. Please request a new one.'
+    case 'email_failed':
+      return 'We could not reach the owner just now. Please try again in a few minutes.'
+    default:
+      return friendlyAuthError(error)
+  }
+}
+
 /** Errors raised by our own database functions use stable message keys. */
 const DB_MESSAGES = {
   rate_limited: 'We have received several requests recently. Please try again later.',

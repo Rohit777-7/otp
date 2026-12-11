@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 
 /**
  * Countdown persisted in sessionStorage so a refresh can't skip the wait.
- * Returns [secondsRemaining, start()].
+ * Returns [secondsRemaining, start(seconds?)].
  */
 export function useCooldown(storageKey, seconds) {
   const read = useCallback(() => {
@@ -18,10 +18,14 @@ export function useCooldown(storageKey, seconds) {
     return () => clearInterval(id)
   }, [remaining, read])
 
-  const start = useCallback(() => {
-    sessionStorage.setItem(storageKey, String(Date.now() + seconds * 1000))
-    setRemaining(seconds)
-  }, [storageKey, seconds])
+  const start = useCallback(
+    (override) => {
+      const secs = Number(override) > 0 ? Number(override) : seconds
+      sessionStorage.setItem(storageKey, String(Date.now() + secs * 1000))
+      setRemaining(secs)
+    },
+    [storageKey, seconds],
+  )
 
   return [remaining, start]
 }

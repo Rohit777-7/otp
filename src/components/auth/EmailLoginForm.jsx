@@ -4,18 +4,19 @@ import { useNavigate } from 'react-router-dom'
 import { authConfig } from '../../config/site'
 import { useAuth } from '../../hooks/useAuth'
 import { useCooldown } from '../../hooks/useCooldown'
-import { friendlyAuthError } from '../../lib/errors'
+import { friendlyCodeError } from '../../lib/errors'
 import { getOtpEmail, OTP_COOLDOWN_KEY, rememberOtpEmail } from '../../lib/otpSession'
 import { normalizeEmail, validateEmailField } from '../../lib/validation'
-import { sendEmailOtp } from '../../services/auth'
+import { requestLoginCode } from '../../services/auth'
 import ConfigNotice from '../ConfigNotice'
 import Alert from '../ui/Alert'
 import Button from '../ui/Button'
 import TextField from '../ui/TextField'
 
 /**
- * Email -> "Send me a code". On success, moves to /verify. A resend cooldown
- * (persisted per tab) stops repeated sends; Supabase also rate-limits server-side.
+ * Email -> "Request a code". The code is emailed to the site owner (never to
+ * the visitor), then we move to /verify. A per-tab cooldown mirrors the
+ * server's 60-second limit; the database enforces all rate limits.
  */
 const EmailLoginForm = forwardRef(function EmailLoginForm({ from, initialEmail = '' }, inputRef) {
   const { configured } = useAuth()
@@ -50,12 +51,19 @@ const EmailLoginForm = forwardRef(function EmailLoginForm({ from, initialEmail =
 
     setSending(true)
     try {
-      await sendEmailOtp(normalized)
+      await requestLoginCode(normalized)
       rememberOtpEmail(normalized)
       startCooldown()
       navigate('/verify', { state: { email: normalized, from } })
     } catch (err) {
-      setFormError(friendlyAuthError(err))
+      if (err.code === 'too_soon') {
+        // A code for this email was requested moments ago (maybe in another tab).
+        rememberOtpEmail(normalized)
+        startCooldown(err.retryAfter)
+        navigate('/verify', { state: { email: normalized, from } })
+        return
+      }
+      setFormError(friendlyCodeError(err))
     } finally {
       setSending(false)
     }
@@ -85,7 +93,7 @@ const EmailLoginForm = forwardRef(function EmailLoginForm({ from, initialEmail =
       {formError && <Alert tone="error" className="mb-4">{formError}</Alert>}
 
       <Button type="submit" variant="primary" fullWidth loading={sending} disabled={!configured} className="mt-1 group">
-        {sending ? 'Sending code' : 'Send me a code'}
+        {sending ? 'Requesting code' : 'Request a code'}
         {!sending && (
           <ArrowRight
             aria-hidden="true"
@@ -97,7 +105,7 @@ const EmailLoginForm = forwardRef(function EmailLoginForm({ from, initialEmail =
 
       {cooldown > 0 && !sending && (
         <p className="mt-4 text-center text-xs text-faint" aria-live="polite">
-          A code was sent recently. You can request another in {cooldown}s.
+          A code was requested recently. You can request another in {cooldown}s.
         </p>
       )}
     </form>

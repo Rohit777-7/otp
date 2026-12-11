@@ -85,13 +85,17 @@ async function handleSupabase(route) {
   const claims = userFromAuth(req)
   const me = claims && users[claims.email]
 
-  if (path === '/auth/v1/otp') {
-    if (body.email === 'ratelimited@example.com') return json(429, { code: 'over_email_send_rate_limit', msg: 'email rate limit exceeded' })
-    return json(200, {})
+  // Edge Functions (owner-controlled codes)
+  if (path === '/functions/v1/request-code') {
+    if (body.email === 'ratelimited@example.com') return json(429, { error: 'rate_limited' })
+    return json(200, { ok: true, expires_in: 600 })
   }
-  if (path === '/auth/v1/verify') {
-    if (body.token === '123456' && users[body.email]) return json(200, session(body.email))
-    return json(403, { code: 'otp_expired', msg: 'Token has expired or is invalid' })
+  if (path === '/functions/v1/verify-code') {
+    if (body.code === '123456' && users[body.email]) {
+      const s = session(body.email)
+      return json(200, { ok: true, session: { access_token: s.access_token, refresh_token: s.refresh_token, expires_at: s.expires_at } })
+    }
+    return json(400, { error: 'invalid_code' })
   }
   if (path === '/auth/v1/user') return me ? json(200, session(claims.email).user) : json(401, { msg: 'invalid' })
   if (path === '/auth/v1/logout') return route.fulfill({ status: 204, headers: cors })
@@ -175,7 +179,7 @@ const settle = (page) => page.waitForTimeout(350)
 async function signIn(page, email) {
   await page.goto(BASE + '/login')
   await page.getByLabel('Email address').fill(email)
-  await page.getByRole('button', { name: /send me a code/i }).click()
+  await page.getByRole('button', { name: /request a code/i }).click()
   await page.waitForURL('**/verify')
   await page.getByLabel('Verification code').fill('123456')
 }
@@ -188,21 +192,23 @@ console.log('Landing')
   await page.waitForLoadState('networkidle')
   ok(await page.getByRole('heading', { level: 1, name: 'Rational House' }).isVisible(), 'brand title visible')
   ok(await page.getByText('Private Preview', { exact: true }).isVisible(), 'PRIVATE PREVIEW label')
-  for (const n of [/i have access/i, /request access/i, /send me a code/i]) ok(await page.getByRole(n.source.includes('request') ? 'link' : 'button', { name: n }).isVisible(), `"${n.source}" present`)
+  ok(await page.getByRole('button', { name: /i have access/i }).isVisible(), '"I have access" present')
+  ok(await page.getByRole('link', { name: /request access/i }).isVisible(), '"Request access" present')
+  ok(await page.getByRole('button', { name: /request a code/i }).isVisible(), '"Request a code" present')
   ok((await page.title()) === 'Rational House · Private Preview', 'document title')
   const fontOk = await page.evaluate(() => document.fonts.check('300 48px "Cormorant Garamond Variable"'))
   ok(fontOk, 'self-hosted display font loaded')
   await settle(page); await shot(page, '01-landing-desktop', false)
   await page.getByRole('button', { name: /i have access/i }).click()
   ok(await page.evaluate(() => document.activeElement?.type === 'email'), '"I have access" focuses the email field')
-  await page.getByRole('button', { name: /send me a code/i }).click()
+  await page.getByRole('button', { name: /request a code/i }).click()
   ok(await page.getByText('Please enter your email address.').isVisible(), 'empty email -> inline error')
   await page.getByLabel('Email address').fill('not-an-email')
-  await page.getByRole('button', { name: /send me a code/i }).click()
+  await page.getByRole('button', { name: /request a code/i }).click()
   ok(await page.getByText('Please enter a valid email address.').isVisible(), 'invalid email -> inline error')
-  ok(!calls.some((c) => c.path === '/auth/v1/otp'), 'no OTP request sent for invalid input')
+  ok(!calls.some((c) => c.path === '/functions/v1/request-code'), 'no code request sent for invalid input')
   await page.getByLabel('Email address').fill('ratelimited@example.com')
-  await page.getByRole('button', { name: /send me a code/i }).click()
+  await page.getByRole('button', { name: /request a code/i }).click()
   ok(await page.getByText(/too many attempts/i).isVisible(), 'server rate limit -> friendly message')
   await shot(page, '02-landing-errors', false)
   await ctx.close()
@@ -257,20 +263,21 @@ console.log('\nMember login')
   await page.waitForURL('**/login')
   ok(true, 'logged-out /dashboard redirects to /login')
   await page.getByLabel('Email address').fill('  Member@Example.com ')
-  await page.getByRole('button', { name: /send me a code/i }).click()
+  await page.getByRole('button', { name: /request a code/i }).click()
   await page.waitForURL('**/verify')
-  const otp = calls.filter((c) => c.path === '/auth/v1/otp')
-  ok(otp.at(-1)?.body.email === 'member@example.com', 'OTP requested for normalized email')
-  ok(otp.at(-1)?.body.create_user === true, 'create_user flag sent')
+  const otp = calls.filter((c) => c.path === '/functions/v1/request-code')
+  ok(otp.at(-1)?.body.email === 'member@example.com', 'code requested (Edge Function) for normalized email')
+  ok(!calls.some((c) => c.path === '/auth/v1/otp'), "Supabase's own email OTP is not used")
+  ok(await page.getByText(/codes are not emailed to visitors/i).isVisible(), 'verify page says to get the code from the owner')
   ok(await page.getByText('member@example.com').isVisible(), 'verify page shows email')
   await settle(page); await shot(page, '06-verify')
   await page.getByLabel('Verification code').fill('000000')
-  await page.getByText(/expired or is no longer valid/i).waitFor()
+  await page.getByText(/that code is not correct/i).waitFor()
   ok(true, 'wrong code -> friendly error')
   await settle(page); await shot(page, '07-verify-error', false)
-  ok(await page.getByText(/resend in \d+s/).isVisible(), 'resend cooldown shown')
+  ok(await page.getByText(/request again in \d+s/).isVisible(), 'resend cooldown shown')
   await page.reload()
-  ok(await page.getByText('member@example.com').isVisible() && await page.getByText(/resend in \d+s/).isVisible(), 'email + cooldown survive refresh')
+  ok(await page.getByText('member@example.com').isVisible() && await page.getByText(/request again in \d+s/).isVisible(), 'email + cooldown survive refresh')
   await page.getByLabel('Verification code').fill('123456')
   await page.waitForURL('**/dashboard')
   ok(true, 'correct code -> /dashboard (originally requested page)')
@@ -296,6 +303,8 @@ console.log('\nMember login')
   const p2 = await ctx.newPage(); await p2.goto(BASE + '/dashboard'); await p2.getByText('The Collection').waitFor()
   ok(true, 'session persists in a new tab'); await p2.close()
 
+  ok(calls.some((c) => c.path === '/functions/v1/verify-code' && c.body.code === '123456'), 'code verified by the verify-code Edge Function')
+
   // Revocation while signed in: next focus re-check kicks the user out
   users['member@example.com'].status = 'revoked'
   await page.evaluate(() => window.dispatchEvent(new Event('focus')))
@@ -307,6 +316,23 @@ console.log('\nMember login')
   ok(calls.some((c) => c.path === '/auth/v1/logout' && c.search.includes('scope=global')), 'sign-out revokes session globally')
   const stored = await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('auth-token')))
   ok(stored.length === 0, 'session removed from storage')
+  users['member@example.com'].status = 'approved'
+  await ctx.close()
+}
+
+// 3b. Server-side session expiry
+console.log('\nSession expiry')
+{
+  const { ctx, page } = await newPage()
+  await signIn(page, 'member@example.com')
+  await page.waitForURL('**/dashboard')
+  users['member@example.com'].status = 'expired'
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await page.waitForURL('**/login')
+  ok(await page.getByText('Your session has ended').isVisible(), "server says 'expired' -> signed out with a notice")
+  const left = await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('auth-token')))
+  ok(left.length === 0, 'expired session cleared from the browser')
+  await settle(page); await shot(page, '10b-session-expired', false)
   users['member@example.com'].status = 'approved'
   await ctx.close()
 }

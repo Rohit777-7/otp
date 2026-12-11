@@ -1,0 +1,10 @@
+# Used only if you deploy with the Supabase CLI (`npx supabase functions deploy`).
+# Visitors are not signed in when they request or verify a code, so the
+# platform's JWT check must be off for these two functions. Each function
+# does its own validation, origin check and rate limiting instead.
+
+[functions.request-code]
+verify_jwt = false
+
+[functions.verify-code]
+verify_jwt = false

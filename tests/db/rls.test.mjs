@@ -3,6 +3,7 @@
 import { PGlite } from '@electric-sql/pglite'
 import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { createHash } from 'node:crypto'
 
 const dir = process.argv[2] || join(process.cwd(), 'supabase', 'migrations')
 const db = new PGlite()
@@ -22,6 +23,8 @@ await db.exec(`
   grant usage on schema auth to anon, authenticated, service_role;
   grant usage on schema public to anon, authenticated, service_role;
   create table auth.users (id uuid primary key default gen_random_uuid(), email text);
+  create table auth.sessions (id uuid primary key default gen_random_uuid(), user_id uuid not null,
+    created_at timestamptz not null default now(), not_after timestamptz);
   create function auth.jwt() returns jsonb language sql stable as $$
     select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb $$;
   create function auth.uid() returns uuid language sql stable as $$
@@ -33,9 +36,9 @@ for (const f of readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()) {
   await db.exec(readFileSync(join(dir, f), 'utf8'))
   console.log('applied', f)
 }
-// Idempotency: re-run the main migration.
-await db.exec(readFileSync(join(dir, readdirSync(dir).sort()[0]), 'utf8'))
-console.log('re-applied main migration (idempotent)\n')
+// Idempotency: re-run every migration, in order.
+for (const f of readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()) await db.exec(readFileSync(join(dir, f), 'utf8'))
+console.log('re-applied all migrations (idempotent)\n')
 
 // ---------- helpers ----------
 async function as(role, claims, sql, params = [], headers = null) {
@@ -53,7 +56,19 @@ async function as(role, claims, sql, params = [], headers = null) {
   }
 }
 const anon = (sql, p, h) => as('anon', null, sql, p, h)
-const user = (u) => (sql, p) => as('authenticated', { sub: u.id, email: u.email, role: 'authenticated' }, sql, p)
+// Each test user gets a real auth.sessions row, like a Supabase sign-in.
+const sessions = new Map()
+async function sessionFor(u) {
+  if (!sessions.has(u.id)) {
+    const s = await db.query('insert into auth.sessions (user_id) values ($1) returning id', [u.id])
+    sessions.set(u.id, s.rows[0].id)
+  }
+  return sessions.get(u.id)
+}
+const user = (u) => async (sql, p) =>
+  as('authenticated', { sub: u.id, email: u.email, role: 'authenticated', session_id: await sessionFor(u) }, sql, p)
+const service = (sql, p) => as('service_role', { role: 'service_role' }, sql, p)
+const hash = (s) => createHash('sha256').update(s).digest('hex')
 async function signUp(email) {
   const r = await db.query('insert into auth.users (email) values ($1) returning id, email', [email])
   return r.rows[0]
@@ -218,6 +233,137 @@ ok(r.rows?.[0].s === 'none', "unknown user is 'none'")
 
 r = await asBoss(`select public.admin_get_stats() s`)
 console.log('  final stats', JSON.stringify(r.rows?.[0]?.s))
+
+// ---------- owner-issued login codes ----------
+console.log('\nLogin codes (owner-controlled OTP)')
+const backdate = (email, secs) =>
+  db.query(`update public.login_codes set created_at = created_at - make_interval(secs => $2) where email = $1`, [email, secs])
+
+for (const [who, fn] of [['anon', anon], ['member', asAda]]) {
+  r = await fn(`select public.login_code_issue('x@y.co', '${hash('a')}')`)
+  ok(r.error && /permission denied/.test(errMsg(r)), `${who} cannot issue codes`, errMsg(r))
+  r = await fn(`select public.login_code_verify('x@y.co', '${hash('a')}')`)
+  ok(r.error && /permission denied/.test(errMsg(r)), `${who} cannot verify codes directly`, errMsg(r))
+  r = await fn(`select * from public.login_codes`)
+  ok(r.error && /permission denied/.test(errMsg(r)), `${who} cannot read login_codes`, errMsg(r))
+}
+
+const ipA = hash('ip-a')
+r = await service(`select public.login_code_issue($1, $2, $3) j`, ['  New@Visitor.com ', hash('new:111111'), ipA])
+let j = r.rows?.[0]?.j
+ok(j?.result === 'ok' && j.status === 'unknown' && j.id, 'service role issues a code for an unknown visitor', errMsg(r) || JSON.stringify(j))
+const stored1 = (await db.query(`select * from public.login_codes where email = 'new@visitor.com'`)).rows
+ok(stored1.length === 1 && stored1[0].code_hash === hash('new:111111'), 'stored as hash under normalized email')
+const ttl = (new Date(stored1[0].expires_at) - new Date(stored1[0].created_at)) / 1000
+ok(Math.abs(ttl - 600) < 2, 'code expires after 10 minutes', String(ttl))
+
+r = await service(`select public.login_code_issue($1, $2, $3) j`, ['new@visitor.com', hash('new:222222'), ipA])
+ok(r.rows?.[0]?.j.result === 'too_soon' && r.rows[0].j.retry_after > 0, 'second code within 60s -> too_soon')
+
+r = await service(`select public.login_code_issue($1, $2) j`, ['ada@example.com', hash('ada:1')])
+ok(r.rows?.[0]?.j.status === 'approved' && r.rows[0].j.full_name === 'Ada Lovelace', 'owner email context: status + name')
+r = await service(`select public.login_code_issue($1, $2) j`, ['boss@example.com', hash('boss:1')])
+ok(r.rows?.[0]?.j.status === 'admin', 'owner email context: admin')
+
+// wrong code x4 -> invalid, 5th -> locked
+let results = []
+for (let i = 0; i < 5; i++) {
+  r = await service(`select public.login_code_verify($1, $2, $3) v`, ['new@visitor.com', hash('new:999999'), hash('ip-b')])
+  results.push(r.rows?.[0]?.v)
+}
+ok(results.join(',') === 'invalid,invalid,invalid,invalid,locked', 'wrong codes: 4x invalid then locked', results.join(','))
+r = await service(`select public.login_code_verify($1, $2) v`, ['new@visitor.com', hash('new:111111')])
+ok(r.rows?.[0]?.v === 'locked', 'even the correct code fails once locked', r.rows?.[0]?.v)
+
+// new code after the cooldown; correct code works exactly once
+await backdate('new@visitor.com', 61)
+r = await service(`select public.login_code_issue($1, $2, $3) j`, ['new@visitor.com', hash('new:333333'), ipA])
+ok(r.rows?.[0]?.j.result === 'ok', 'new code allowed after 60s')
+r = await service(`select public.login_code_verify($1, $2) v`, ['NEW@visitor.com', hash('new:333333')])
+ok(r.rows?.[0]?.v === 'ok', 'correct code -> ok (email case-insensitive)')
+r = await service(`select public.login_code_verify($1, $2) v`, ['new@visitor.com', hash('new:333333')])
+ok(r.rows?.[0]?.v === 'invalid', 'code is single-use', r.rows?.[0]?.v)
+ok((await db.query(`select status from public.approved_emails where email = 'new@visitor.com'`)).rows[0]?.status === 'active',
+  'verified visitor is auto-approved')
+
+// a newer code supersedes the older one
+await backdate('new@visitor.com', 61)
+await service(`select public.login_code_issue($1, $2) j`, ['new@visitor.com', hash('new:444444')])
+await backdate('new@visitor.com', 61)
+await service(`select public.login_code_issue($1, $2) j`, ['new@visitor.com', hash('new:555555')])
+r = await service(`select public.login_code_verify($1, $2) v`, ['new@visitor.com', hash('new:444444')])
+ok(r.rows?.[0]?.v === 'invalid', 'older code stops working when a new one is issued', r.rows?.[0]?.v)
+
+// expiry
+await backdate('new@visitor.com', 61)
+await service(`select public.login_code_issue($1, $2) j`, ['new@visitor.com', hash('new:666666')])
+await db.query(`update public.login_codes set expires_at = now() - interval '1 second' where code_hash = $1`, [hash('new:666666')])
+r = await service(`select public.login_code_verify($1, $2) v`, ['new@visitor.com', hash('new:666666')])
+ok(r.rows?.[0]?.v === 'expired', 'expired code -> expired', r.rows?.[0]?.v)
+
+// revoked members are not re-approved by a code
+await asBoss(`select public.admin_revoke_access('guest@example.com')`)
+await service(`select public.login_code_issue($1, $2) j`, ['guest@example.com', hash('guest:1')])
+r = await service(`select public.login_code_verify($1, $2) v`, ['guest@example.com', hash('guest:1')])
+ok(r.rows?.[0]?.v === 'ok' && (await db.query(`select status from public.approved_emails where email='guest@example.com'`)).rows[0].status === 'revoked',
+  'revoked member: code accepted but access stays revoked')
+
+// pending request is closed as approved
+await anon(`select public.submit_access_request($1,$2,$3)`, ['Pat Pending', 'pat@example.com', REASON], { 'cf-connecting-ip': '5.5.5.5' })
+await service(`select public.login_code_issue($1, $2) j`, ['pat@example.com', hash('pat:1')])
+await service(`select public.login_code_verify($1, $2) v`, ['pat@example.com', hash('pat:1')])
+ok((await db.query(`select status from public.access_requests where email='pat@example.com'`)).rows[0].status === 'approved',
+  'pending request is marked approved after verification')
+
+// auto-approve can be switched off
+await service(`select public.login_code_issue($1, $2) j`, ['manual@example.com', hash('m:1')])
+await service(`select public.login_code_verify($1, $2, null, 5, false) v`, ['manual@example.com', hash('m:1')])
+ok((await db.query(`select count(*)::int c from public.approved_emails where email='manual@example.com'`)).rows[0].c === 0,
+  'with auto-approve off, verification does not grant access')
+
+// rate limits
+let ipLimited = null
+for (let i = 0; i < 11; i++) {
+  r = await service(`select public.login_code_issue($1, $2, $3) j`, [`ip${i}@example.com`, hash('ip:' + i), hash('ip-flood')])
+  if (r.rows?.[0]?.j.result !== 'ok') { ipLimited = { i, res: r.rows?.[0]?.j.result }; break }
+}
+ok(ipLimited?.i === 10 && ipLimited.res === 'rate_limited', '11th code from one IP within an hour is refused', JSON.stringify(ipLimited))
+let failLimited = null
+for (let i = 0; i < 21; i++) {
+  r = await service(`select public.login_code_verify($1, $2, $3) v`, [`guess${i}@example.com`, hash('x'), hash('ip-guesser')])
+  if (r.rows?.[0]?.v === 'rate_limited') { failLimited = i; break }
+}
+ok(failLimited === 20, 'verification blocked after 20 failures per IP in 15 minutes', String(failLimited))
+await db.query(`delete from public.login_codes`)
+let globalLimited = null
+for (let i = 0; i < 51; i++) {
+  r = await service(`select public.login_code_issue($1, $2) j`, [`g${i}@example.com`, hash('g:' + i)])
+  if (r.rows?.[0]?.j.result !== 'ok') { globalLimited = i; break }
+}
+ok(globalLimited === 50, 'global limit: 50 codes per hour', String(globalLimited))
+
+// ---------- server-side session validity ----------
+console.log('\nSessions')
+r = await asAda(`select public.get_my_access_status() s`)
+ok(r.rows?.[0].s === 'approved', 'live session: approved')
+const adaSession = sessions.get(ada.id)
+await db.query(`update auth.sessions set created_at = now() - interval '8 days' where id = $1`, [adaSession])
+r = await asAda(`select public.get_my_access_status() s`)
+ok(r.rows?.[0].s === 'expired', "session older than 7 days -> 'expired'", r.rows?.[0]?.s)
+r = await asAda(`select count(*)::int c from public.private_content`)
+ok(r.rows?.[0].c === 0, 'expired session cannot read content')
+await db.query(`update auth.sessions set created_at = now() where id = $1`, [adaSession])
+r = await asAda(`select count(*)::int c from public.private_content`)
+ok(r.rows?.[0].c === 3, 'fresh session reads content again')
+await db.query(`delete from auth.sessions where id = $1`, [adaSession]) // = sign-out / session revoked
+r = await asAda(`select count(*)::int c from public.private_content`)
+ok(r.rows?.[0].c === 0, 'signed-out session (still-valid JWT) cannot read content')
+r = await as('authenticated', { sub: boss.id, email: boss.email, role: 'authenticated' }, `select public.admin_get_stats()`)
+ok(errMsg(r) === 'not_authorized', 'admin JWT without a session cannot use admin functions', errMsg(r))
+const adaLive = (await db.query('insert into auth.sessions (user_id) values ($1) returning id', [ada.id])).rows[0].id
+r = await as('authenticated', { sub: boss.id, email: boss.email, role: 'authenticated', session_id: adaLive },
+  `select public.get_my_access_status() s`)
+ok(r.rows?.[0].s === 'expired', "another user's session id is not accepted", r.rows?.[0]?.s)
 
 // Search-path hardening: every SECURITY DEFINER function pins search_path
 const lax = (await db.query(`
