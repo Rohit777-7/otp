@@ -2,7 +2,7 @@
 -- Run in Supabase > SQL Editor. Replace the address below with your own.
 -- The person can sign in before or after this runs; either way works.
 insert into public.admin_users (email)
-values (lower(trim('rohityadavit45@gmail.com')))
+values (lower(trim('you@example.com')))
 on conflict (email) do nothing;
 
 -- Link to an existing account, if this email has already signed in once.
